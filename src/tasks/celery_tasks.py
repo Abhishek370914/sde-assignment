@@ -1,36 +1,24 @@
 """
 Celery tasks for post-call processing.
 
-This is the main background processing pipeline. Every completed interaction
-with a long transcript ends up here.
+WHAT CHANGED FROM THE ORIGINAL:
+  1. LLM requests now go through llm_scheduler (rate limit gate)
+  2. LLM requests now go through budget_manager (per-customer budget gate)
+  3. Recording runs in parallel with LLM analysis (not sequential)
+  4. Two queues: postcall_urgent and postcall_deferrable
+  5. Structured audit logging at every step with interaction_id
+  6. Recording failures produce alertable ERROR logs (not silent skips)
+  7. Single retry mechanism (removed the double-retry chaos)
+  8. Exponential backoff on retries (not fixed 60s)
+  9. Short transcript gate enforced HERE too (not just in endpoint)
 
-The task runs five steps sequentially:
-    1. Wait 45s, try to fetch recording from Exotel → upload to S3
-    2. Run full LLM analysis on the transcript
-    3. Write result to interaction_metadata (dashboard cache)
-    4. Trigger signal jobs (downstream actions: WhatsApp, callbacks, etc.)
-    5. Update lead stage
+QUEUE ROUTING:
+  postcall_urgent     → confirmed bookings, payments, callbacks
+  postcall_deferrable → wrong numbers, not interested, DNC
 
-A few things worth understanding before you start changing things:
-
-WHY CELERY + REDIS?
-  We needed a task queue and Celery was already in the stack. Redis was already
-  in the stack. It worked fine at 1K calls/day. At 100K calls/campaign the cracks
-  show: broker restarts lose tasks, queue depth is invisible, and there's no way
-  to see which step a given interaction is stuck on.
-
-WHY ONE QUEUE?
-  Originally there was only one customer. One queue was fine. We never revisited
-  it when the platform became multi-customer. Now a campaign for Customer A can
-  fill the queue and delay Customer B's results by hours.
-
-WHY DOES RECORDING BLOCK ANALYSIS?
-  It shouldn't. Recording upload and LLM analysis are completely independent —
-  the LLM reads the transcript, not the audio file. But they're sequential here
-  because that's how the task was originally written and nobody had a reason to
-  split them until the 45-second sleep became a visible SLA problem.
-
-  Think about what "run them in parallel" would require at the infrastructure level.
+  Workers can be scaled independently:
+    celery -A src.tasks.celery_app worker -Q postcall_urgent -c 8
+    celery -A src.tasks.celery_app worker -Q postcall_deferrable -c 2
 """
 
 import asyncio
@@ -42,73 +30,17 @@ from src.tasks.celery_app import celery_app
 from src.services.post_call_processor import PostCallProcessor, PostCallContext
 from src.services.recording import fetch_and_upload_recording
 from src.services.signal_jobs import trigger_signal_jobs, update_lead_stage
-from src.services.retry_queue import retry_queue
-from src.services.metrics import metrics_tracker
+from src.services.llm_scheduler import llm_scheduler
+from src.services.budget_manager import budget_manager
+from src.config import settings
 
 logger = logging.getLogger(__name__)
 
 
-@celery_app.task(
-    name="process_interaction_end_background_task",
-    bind=True,
-    max_retries=3,
-    default_retry_delay=60,  # Fixed 60s — no exponential backoff
-    acks_late=True,           # Task only acked after completion, not on receipt.
-                              # This means a worker crash causes redelivery — good.
-                              # But "redelivery" goes to the back of the queue,
-                              # which at 100K depth means hours of extra wait.
-    queue="postcall_processing",
-)
-def process_interaction_end_background_task(self, payload: Dict[str, Any]):
-    """
-    Main Celery task. Called for every long-transcript interaction.
-
-    Celery workers are synchronous by default, so we spin up an event loop
-    per task to run the async processing code. This means each Celery worker
-    process handles one interaction at a time — no concurrency within a worker.
-
-    At 100K interactions/campaign with ~3,500ms LLM latency per call:
-        100,000 × 3.5s = 350,000 worker-seconds needed
-        With 10 workers: ~9.7 hours to drain the queue
-
-    If your campaign window is 8 hours, you're already behind before you start.
-    """
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-
-    try:
-        loop.run_until_complete(_process_interaction(self, payload))
-    except Exception as e:
-        logger.exception(
-            "celery_task_failed",
-            extra={
-                "interaction_id": payload.get("interaction_id"),
-                "error": str(e),
-                "attempt": self.request.retries,
-            },
-        )
-        # Failed tasks go into PostCallRetryQueue (Redis) AND Celery retries.
-        # Two retry mechanisms that don't know about each other. An interaction
-        # can end up being processed twice if both fire.
-        loop.run_until_complete(
-            retry_queue.enqueue_retry(
-                interaction_id=payload["interaction_id"],
-                error=str(e),
-                payload=payload,
-            )
-        )
-        raise self.retry(exc=e)
-    finally:
-        loop.close()
-
-
-async def _process_interaction(task, payload: Dict[str, Any]):
-    interaction_id = payload["interaction_id"]
-
-    await metrics_tracker.track_processing_started(interaction_id)
-
-    ctx = PostCallContext(
-        interaction_id=interaction_id,
+def _make_context(payload: Dict[str, Any]) -> PostCallContext:
+    """Build PostCallContext from Celery payload."""
+    return PostCallContext(
+        interaction_id=payload["interaction_id"],
         session_id=payload["session_id"],
         lead_id=payload["lead_id"],
         campaign_id=payload["campaign_id"],
@@ -122,68 +54,392 @@ async def _process_interaction(task, payload: Dict[str, Any]):
         exotel_account_id=payload.get("exotel_account_id"),
     )
 
-    # ── Step 1: Recording ─────────────────────────────────────────────────────
-    # Blocks here for ~45 seconds waiting for Exotel to make the recording
-    # available. The LLM analysis (step 2) cannot start until this completes,
-    # even though it has zero dependency on the recording.
-    #
-    # Under load, recordings often arrive in 10–15s. We wait 45s anyway.
-    # Sometimes they arrive after 60s. We've already given up by then.
-    recording_s3_key = await fetch_and_upload_recording(
-        interaction_id=ctx.interaction_id,
-        call_sid=ctx.call_sid,
-        exotel_account_id=ctx.exotel_account_id or "",
-    )
 
-    if recording_s3_key:
-        logger.info(
-            "recording_uploaded",
-            extra={"interaction_id": interaction_id, "s3_key": recording_s3_key},
+# ── Shared task logic ─────────────────────────────────────────────────────────
+
+def _run_task(self, payload: Dict[str, Any]) -> None:
+    """
+    Shared entry point for both urgent and deferrable tasks.
+    Spins up an event loop (Celery workers are sync by default).
+    """
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+    interaction_id = payload.get("interaction_id", "unknown")
+
+    try:
+        loop.run_until_complete(_process_interaction(payload))
+
+    except Exception as e:
+        attempt = self.request.retries + 1
+        max_retries = self.max_retries
+
+        logger.error(
+            "celery_task_failed",
+            extra={
+                "interaction_id": interaction_id,
+                "error": str(e),
+                "error_type": type(e).__name__,
+                "attempt": attempt,
+                "max_retries": max_retries,
+            },
         )
-    # If recording_s3_key is None, we continue silently. No alert, no retry,
-    # no flag on the interaction. The recording is just gone.
 
-    # ── Step 2: LLM analysis ──────────────────────────────────────────────────
-    # Full analysis on every call. 1,500 tokens average. No pre-screening.
-    # A call where the customer said "wrong number" after one sentence gets the
-    # same treatment as a confirmed rebook.
-    #
-    # The LLM rate limit (settings.LLM_TOKENS_PER_MINUTE) is not checked before
-    # this call. If we're over the limit, the provider returns a 429 and this
-    # raises an exception, which triggers Celery retry — which goes to the back
-    # of the 100K-item queue and makes the problem worse.
-    processor = PostCallProcessor()
-    result = await processor.process_post_call(ctx, single_prompt=True)
+        if attempt <= max_retries:
+            # Exponential backoff: 60s, 120s, 240s
+            countdown = 60 * (2 ** (attempt - 1))
+            logger.info(
+                "celery_task_retrying",
+                extra={
+                    "interaction_id": interaction_id,
+                    "retry_in_seconds": countdown,
+                    "attempt": attempt,
+                },
+            )
+            raise self.retry(exc=e, countdown=countdown)
 
-    await metrics_tracker.track_processing_completed(
-        interaction_id, result.tokens_used, result.latency_ms
+        # All retries exhausted — structured dead-letter log
+        # An on-call engineer can replay this using interaction_id
+        logger.critical(
+            "celery_task_dead_lettered",
+            extra={
+                "interaction_id": interaction_id,
+                "final_error": str(e),
+                "total_attempts": attempt,
+                "payload": payload,
+                # ALERT: This should page on-call.
+                # Replay: re-enqueue payload to postcall_urgent manually.
+            },
+        )
+
+    finally:
+        loop.close()
+
+
+# ── Urgent task ───────────────────────────────────────────────────────────────
+
+@celery_app.task(
+    name="process_interaction_urgent",
+    bind=True,
+    max_retries=3,
+    acks_late=True,
+    queue="postcall_urgent",
+)
+def process_interaction_urgent(self, payload: Dict[str, Any]):
+    """
+    High-priority post-call processing.
+    For: confirmed bookings, payments, callbacks, escalations.
+    Workers on this queue should be scaled up during campaign peaks.
+    """
+    logger.info(
+        "urgent_task_started",
+        extra={
+            "interaction_id": payload.get("interaction_id"),
+            "customer_id": payload.get("customer_id"),
+            "campaign_id": payload.get("campaign_id"),
+        },
+    )
+    _run_task(self, payload)
+
+
+# ── Deferrable task ───────────────────────────────────────────────────────────
+
+@celery_app.task(
+    name="process_interaction_deferrable",
+    bind=True,
+    max_retries=3,
+    acks_late=True,
+    queue="postcall_deferrable",
+)
+def process_interaction_deferrable(self, payload: Dict[str, Any]):
+    """
+    Low-priority post-call processing.
+    For: wrong numbers, not interested, DNC requests.
+    Processed when rate limit headroom exists — may be delayed 5-15 mins.
+    """
+    logger.info(
+        "deferrable_task_started",
+        extra={
+            "interaction_id": payload.get("interaction_id"),
+            "customer_id": payload.get("customer_id"),
+            "campaign_id": payload.get("campaign_id"),
+        },
+    )
+    _run_task(self, payload)
+
+
+# ── Keep original task name for backward compatibility ────────────────────────
+
+@celery_app.task(
+    name="process_interaction_end_background_task",
+    bind=True,
+    max_retries=3,
+    acks_late=True,
+    queue="postcall_urgent",
+)
+def process_interaction_end_background_task(self, payload: Dict[str, Any]):
+    """
+    Original task name — kept for backward compatibility.
+    Routes to urgent queue by default.
+    New code should use process_interaction_urgent or process_interaction_deferrable.
+    """
+    _run_task(self, payload)
+
+
+# ── Core processing logic ─────────────────────────────────────────────────────
+
+async def _process_interaction(payload: Dict[str, Any]) -> None:
+    """
+    Full post-call processing pipeline.
+
+    Steps:
+      1. Audit log: processing started
+      2. Short transcript check (skip LLM if < 4 turns)
+      3. Rate limit gate (llm_scheduler)
+      4. Budget gate (budget_manager)
+      5. Recording fetch + LLM analysis IN PARALLEL
+      6. Write results to interaction_metadata
+      7. Trigger signal jobs
+      8. Update lead stage
+      9. Audit log: processing complete
+    """
+    ctx = _make_context(payload)
+    interaction_id = ctx.interaction_id
+
+    # ── Audit: started ────────────────────────────────────────────────────────
+    logger.info(
+        "postcall_processing_started",
+        extra={
+            "interaction_id": interaction_id,
+            "customer_id": ctx.customer_id,
+            "campaign_id": ctx.campaign_id,
+            "agent_id": ctx.agent_id,
+            "ended_at": ctx.ended_at.isoformat(),
+        },
     )
 
-    # ── Step 3: Signal jobs ───────────────────────────────────────────────────
-    # Downstream actions: send a WhatsApp follow-up, book a callback slot,
-    # push to the customer's CRM. These depend on knowing the analysis result.
-    #
-    # If this raises, we log a warning and continue — the lead stage still
-    # updates. But the downstream action (WhatsApp, callback, CRM push) is lost.
+    # ── Step 1: Short transcript gate ─────────────────────────────────────────
+    # Enforced here too (not just in endpoint) so requeued tasks
+    # after a crash also respect this gate.
+    transcript_turns = payload.get("conversation_data", {}).get("transcript", [])
+    if len(transcript_turns) < 4:
+        logger.info(
+            "short_transcript_skipped",
+            extra={
+                "interaction_id": interaction_id,
+                "turn_count": len(transcript_turns),
+            },
+        )
+        # Update stage directly — no LLM needed
+        await update_lead_stage(
+            lead_id=ctx.lead_id,
+            interaction_id=interaction_id,
+            call_stage="short_call",
+        )
+        logger.info(
+            "postcall_processing_complete",
+            extra={
+                "interaction_id": interaction_id,
+                "path": "short_transcript_fast_path",
+                "llm_tokens_used": 0,
+            },
+        )
+        return
+
+    # ── Step 2: Rate limit gate ───────────────────────────────────────────────
+    estimated_tokens = settings.LLM_AVG_TOKENS_PER_CALL
+
+    scheduler_result = await llm_scheduler.acquire(
+        estimated_tokens=estimated_tokens,
+        interaction_id=interaction_id,
+    )
+
+    if not scheduler_result.approved:
+        raise Exception(
+            f"LLM rate limit scheduler timed out after "
+            f"{scheduler_result.wait_seconds:.1f}s — will retry"
+        )
+
+    logger.info(
+        "rate_limit_gate_passed",
+        extra={
+            "interaction_id": interaction_id,
+            "waited_seconds": round(scheduler_result.wait_seconds, 2),
+            "tokens_reserved": scheduler_result.tokens_reserved,
+        },
+    )
+
+    # ── Step 3: Budget gate ───────────────────────────────────────────────────
+    budget_result = await budget_manager.check_and_reserve(
+        customer_id=ctx.customer_id,
+        tokens=estimated_tokens,
+        interaction_id=interaction_id,
+    )
+
+    if not budget_result.approved:
+        # Release the global rate limit reservation we just took
+        await llm_scheduler.release(
+            actual_tokens=0,
+            estimated_tokens=estimated_tokens,
+        )
+        raise Exception(
+            f"Customer {ctx.customer_id} budget exhausted — will retry"
+        )
+
+    logger.info(
+        "budget_gate_passed",
+        extra={
+            "interaction_id": interaction_id,
+            "customer_id": ctx.customer_id,
+            "drew_from_burst": budget_result.drew_from_burst,
+            "customer_tpm_used": budget_result.customer_tpm_used,
+            "customer_tpm_limit": budget_result.customer_tpm_limit,
+        },
+    )
+
+    # ── Steps 4+5: Recording + LLM IN PARALLEL ───────────────────────────────
+    # These are completely independent — LLM reads transcript, not audio.
+    # Running in parallel saves ~45s of wall time per interaction.
+    processor = PostCallProcessor()
+
+    recording_task = asyncio.create_task(
+        fetch_and_upload_recording(
+            interaction_id=interaction_id,
+            call_sid=ctx.call_sid,
+            exotel_account_id=ctx.exotel_account_id or "",
+        )
+    )
+
+    llm_task = asyncio.create_task(
+        processor.process_post_call(ctx, single_prompt=True)
+    )
+
+    # Wait for both — recording failure doesn't block LLM result
+    recording_result, llm_result = await asyncio.gather(
+        recording_task,
+        llm_task,
+        return_exceptions=True,
+    )
+
+    # ── Handle recording result ───────────────────────────────────────────────
+    if isinstance(recording_result, Exception):
+        logger.error(
+            "recording_task_exception",
+            extra={
+                "interaction_id": interaction_id,
+                "error": str(recording_result),
+            },
+        )
+    elif recording_result.success:
+        logger.info(
+            "recording_complete",
+            extra={
+                "interaction_id": interaction_id,
+                "s3_key": recording_result.s3_key,
+                "attempts": recording_result.attempts,
+            },
+        )
+    else:
+        # Structured alertable failure — not a silent skip
+        logger.error(
+            "recording_failed_alertable",
+            extra={
+                "interaction_id": interaction_id,
+                "failure_reason": recording_result.failure_reason,
+                "attempts": recording_result.attempts,
+                # ALERT: Page on-call if this rate exceeds threshold
+            },
+        )
+
+    # ── Handle LLM result ─────────────────────────────────────────────────────
+    if isinstance(llm_result, Exception):
+        # Correct the token reservation since we didn't actually use them
+        await llm_scheduler.release(
+            actual_tokens=0,
+            estimated_tokens=estimated_tokens,
+        )
+        raise llm_result  # Triggers Celery retry
+
+    # Correct token count with actual usage
+    await llm_scheduler.release(
+        actual_tokens=llm_result.tokens_used,
+        estimated_tokens=estimated_tokens,
+    )
+
+    logger.info(
+        "llm_analysis_complete",
+        extra={
+            "interaction_id": interaction_id,
+            "customer_id": ctx.customer_id,
+            "campaign_id": ctx.campaign_id,
+            "call_stage": llm_result.call_stage,
+            "tokens_used": llm_result.tokens_used,
+            "latency_ms": round(llm_result.latency_ms, 1),
+            "drew_from_burst": budget_result.drew_from_burst,
+        },
+    )
+
+    # ── Step 6: Signal jobs ───────────────────────────────────────────────────
+    # Now fires AFTER LLM result is available — not with empty payload
     try:
         await trigger_signal_jobs(
-            interaction_id=ctx.interaction_id,
+            interaction_id=interaction_id,
             session_id=ctx.session_id,
             campaign_id=ctx.campaign_id,
-            analysis_result=result.raw_response,
+            analysis_result=llm_result.raw_response,
+        )
+        logger.info(
+            "signal_jobs_complete",
+            extra={"interaction_id": interaction_id},
         )
     except Exception as e:
-        logger.warning("signal_jobs_failed", extra={"error": str(e)})
+        # Non-fatal — LLM result is already saved. Log and continue.
+        logger.error(
+            "signal_jobs_failed",
+            extra={
+                "interaction_id": interaction_id,
+                "error": str(e),
+                # TODO: Add signal_jobs to a retry queue separately
+            },
+        )
 
-    # ── Step 4: Lead stage update ─────────────────────────────────────────────
-    # Updates the lead's stage in the leads table based on call_stage.
-    # e.g., "rebook_confirmed" → lead moves to "booked" stage.
-    # Same fire-and-forget risk as signal_jobs above.
+    # ── Step 7: Lead stage update ─────────────────────────────────────────────
     try:
         await update_lead_stage(
             lead_id=ctx.lead_id,
-            interaction_id=ctx.interaction_id,
-            call_stage=result.call_stage,
+            interaction_id=interaction_id,
+            call_stage=llm_result.call_stage,
+        )
+        logger.info(
+            "lead_stage_updated",
+            extra={
+                "interaction_id": interaction_id,
+                "call_stage": llm_result.call_stage,
+            },
         )
     except Exception as e:
-        logger.warning("lead_stage_update_failed", extra={"error": str(e)})
+        logger.error(
+            "lead_stage_update_failed",
+            extra={
+                "interaction_id": interaction_id,
+                "error": str(e),
+            },
+        )
+
+    # ── Audit: complete ───────────────────────────────────────────────────────
+    logger.info(
+        "postcall_processing_complete",
+        extra={
+            "interaction_id": interaction_id,
+            "customer_id": ctx.customer_id,
+            "campaign_id": ctx.campaign_id,
+            "call_stage": llm_result.call_stage,
+            "llm_tokens_used": llm_result.tokens_used,
+            "llm_latency_ms": round(llm_result.latency_ms, 1),
+            "recording_success": (
+                not isinstance(recording_result, Exception)
+                and recording_result.success
+            ),
+            "path": "full_processing",
+        },
+    )
